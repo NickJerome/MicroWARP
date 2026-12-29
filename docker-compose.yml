@@ -11,7 +11,6 @@ services:
       - "127.0.0.1:1080:1080"
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
     sysctls:
       # Required for WireGuard mark-based routing
       - net.ipv4.conf.all.src_valid_mark=1
@@ -39,6 +38,14 @@ services:
     #   - MTU=1280                    # WireGuard MTU
     #   - KEEPALIVE=15                # PersistentKeepalive seconds
     #   - ENDPOINT_IP=162.159.192.1:4500 # custom WARP endpoint (WireGuard only)
+    #   - AUTO_HEAL=1                   # 1 = in-place endpoint failover via wg set on health failure (no restart)
+    #   - ENDPOINT_DNS=engage.cloudflareclient.com # official DNS used to build pool dynamically
+    #   - ENDPOINT_DNS_SERVER=223.5.5.5  # explicit DNS for resolving ENDPOINT_DNS (bypasses wg-quick LAN DNS breakage)
+    #   - ENDPOINT_PORTS=4500           # space-separated UDP ports to pair with dynamic IPs (official fallbacks: 2408 500 1701 4500)
+    #   - ENDPOINT_CANDIDATES=          # optional explicit comma-separated override (skips dynamic pool)
+    #   - HEALTHCHECK_INTERVAL=15       # seconds between proxy checks (socks5h via local microsocks)
+    #   - HEALTHCHECK_TIMEOUT=8         # per-probe curl timeout seconds
+    #   - HEALTHCHECK_FAILS=2           # consecutive failures before rotating endpoint
     #   - GH_PROXY=https://github.ednovas.xyz  # GitHub proxy prefix for wgcf download
     #   - TAILSCALE_CIDR=100.64.0.0/10   # IPv4 mesh return path CIDR
     #   - TAILSCALE_CIDR_V6=fd7a:115c:a1e0::/48  # IPv6 mesh return path CIDR

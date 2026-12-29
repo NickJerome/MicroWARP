@@ -67,6 +67,9 @@ COPY entrypoint.sh .
 RUN chmod +x entrypoint.sh \
     && mkdir -p /etc/wireguard /etc/usque
 
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD curl -fsS --max-time 8 --proxy "socks5h://127.0.0.1:${BIND_PORT:-1080}" "https://1.1.1.1/cdn-cgi/trace" 2>/dev/null | grep -q 'warp=on' || exit 1
+
 EXPOSE 1080/tcp
 # WireGuard profile lives under /etc/wireguard (legacy).
 # MASQUE (usque) config defaults to /etc/wireguard/masque-config.json so a

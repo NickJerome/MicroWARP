@@ -25,6 +25,15 @@ CURL_TIMEOUT="${CURL_TIMEOUT:-15}"
 # Keep egress probe short so it never delays SOCKS readiness
 TRACE_TIMEOUT="${TRACE_TIMEOUT:-3}"
 TRACE_CONNECT_TIMEOUT="${TRACE_CONNECT_TIMEOUT:-2}"
+AUTO_HEAL="${AUTO_HEAL:-1}"
+ENDPOINT_CANDIDATES="${ENDPOINT_CANDIDATES:-}"
+ENDPOINT_DNS="${ENDPOINT_DNS:-engage.cloudflareclient.com}"
+ENDPOINT_DNS_SERVER="${ENDPOINT_DNS_SERVER:-223.5.5.5}"
+ENDPOINT_PORTS="${ENDPOINT_PORTS:-4500}"
+HEALTHCHECK_INTERVAL="${HEALTHCHECK_INTERVAL:-15}"
+HEALTHCHECK_TIMEOUT="${HEALTHCHECK_TIMEOUT:-8}"
+HEALTHCHECK_FAILS="${HEALTHCHECK_FAILS:-2}"
+HEALTHCHECK_URL="${HEALTHCHECK_URL:-https://1.1.1.1/cdn-cgi/trace}"
 
 # Tunnel protocol: wireguard (default) | masque
 # Aliases: wg → wireguard; usque → masque
@@ -509,6 +518,145 @@ show_egress_ip() {
 }
 
 # ==========================================
+# 3.5 WireGuard endpoint self-heal (in-place wg set, no restart)
+# Pool: explicit ENDPOINT_CANDIDATES if set; otherwise dynamically resolved from
+# official DNS (engage.cloudflareclient.com) + official ingress CIDRs, refreshed on each failover.
+# ==========================================
+HEAL_DNS_NAME() { printf '%s' "${ENDPOINT_DNS:-engage.cloudflareclient.com}"; }
+
+resolve_dns_ipv4s() {
+    dns_name="$1"
+    nslookup -timeout=2 -retry=1 "$dns_name" "${ENDPOINT_DNS_SERVER:-223.5.5.5}" 2>/dev/null | awk '
+        /^Name:/ {in_ans=1; next}
+        /^Address:/ && in_ans {
+            for (i=2; i<=NF; i++) {
+                v=$i
+                if (v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && v !~ /^127\./) print v
+            }
+        }' || true
+}
+
+build_endpoint_pool() {
+    if [ -n "$ENDPOINT_CANDIDATES" ]; then
+        printf '%s' "$ENDPOINT_CANDIDATES" | tr ',\n' '  ' | tr ' ' '\n' | sed '/^[[:space:]]*$/d'
+        return 0
+    fi
+
+    ips="$(resolve_dns_ipv4s "$(HEAL_DNS_NAME)")"
+    # Official WireGuard ingress ranges (Cloudflare docs): 162.159.192.0/24 (consumer WARP),
+    # 162.159.193.0/24 (One Client). Sample a few addresses dynamically from each.
+    r1=$(( (RANDOM % 253) + 1 ))
+    r2=$(( (RANDOM % 253) + 1 ))
+    r3=$(( (RANDOM % 253) + 1 ))
+    r4=$(( (RANDOM % 253) + 1 ))
+    ips="$(printf '%s\n%s\n' "$ips" "162.159.192.$r1
+162.159.192.$r2
+162.159.193.$r3
+162.159.193.$r4" | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++')"
+
+    out=""
+    for ip in $ips; do
+        for port in $ENDPOINT_PORTS; do
+            case "$port" in *[!0-9]*|"") continue ;; esac
+            out="$out $ip:$port"
+        done
+    done
+    # Fallback seeds only if both DNS and dynamic generation produced nothing
+    if [ -z "${out# }" ]; then
+        out="162.159.192.1:${ENDPOINT_PORTS%% *} 162.159.192.3:${ENDPOINT_PORTS%% *} 188.114.97.1:${ENDPOINT_PORTS%% *}"
+    fi
+    printf '%s\n' $out
+}
+
+start_wg_endpoint_monitor() {
+    case "$AUTO_HEAL" in
+        0|false|FALSE|no|NO) log "端点自动轮换已关闭 (AUTO_HEAL=$AUTO_HEAL)"; return 0 ;;
+    esac
+    if ! command_exists wg || ! command_exists curl; then
+        warn "缺少 wg 或 curl，跳过端点自愈监控"
+        return 0
+    fi
+    (
+        set +e
+        set -f
+        # Route DNS server queries out physical gateway (table 128) so DNS still works when WARP is down.
+        if [ -n "${ORIG_IP_V4:-}" ] && [ -n "${ORIG_GW_V4:-}" ] && [ -n "${ORIG_DEV_V4:-}" ] && command_exists ip; then
+            ip rule add to "${ENDPOINT_DNS_SERVER}" table 128 priority 99 2>/dev/null || true
+        fi
+        interval="$HEALTHCHECK_INTERVAL"
+        timeout_s="$HEALTHCHECK_TIMEOUT"
+        max_fails="$HEALTHCHECK_FAILS"
+        [ "$interval" -ge 5 ] 2>/dev/null || interval=15
+        [ "$timeout_s" -ge 3 ] 2>/dev/null || timeout_s=8
+        [ "$max_fails" -ge 1 ] 2>/dev/null || max_fails=2
+
+        check_warp() {
+            b="$(curl -4 -sS --max-time "$timeout_s" \
+                --proxy "socks5h://127.0.0.1:${LISTEN_PORT}" "$HEALTHCHECK_URL" 2>/dev/null || true)"
+            case "$b" in *warp=on*) return 0 ;; *) return 1 ;; esac
+        }
+
+        fails=0
+        while true; do
+            sleep "$interval"
+            if check_warp; then
+                fails=0
+                continue
+            fi
+
+            fails=$((fails + 1))
+            if [ "$fails" -lt "$max_fails" ]; then
+                continue
+            fi
+
+            peer_pub="$(wg show "$WG_IFACE" peers 2>/dev/null | head -n 1)"
+            if [ -z "$peer_pub" ]; then
+                warn "端点自愈：${WG_IFACE} 无 peer，稍后重试"
+                fails=0
+                continue
+            fi
+
+            pool="$(build_endpoint_pool | awk 'BEGIN{srand()} {printf "%f\t%s\n", rand(), $0}' | sort -n | cut -f2-)"
+            n="$(printf '%s\n' $pool | wc -l)"
+            cur_ep="$(wg show "$WG_IFACE" endpoints 2>/dev/null | awk 'NR==1 {print $2}')"
+            log "🔄 端点自愈：连续 ${fails} 次探测失败（当前 ${cur_ep:-unknown}），开始从动态池 (${n} 个候选) 轮换"
+            fails=0
+
+            tried=""
+            attempts=0
+            max_attempts=$((n < 6 ? n : 6))
+            recovered=0
+            while [ "$attempts" -lt "$max_attempts" ]; do
+                # Pick first untried candidate in pool (skip current)
+                cand=""
+                for c in $pool; do
+                    [ "$c" = "$cur_ep" ] && continue
+                    case " $tried " in *" $c "*) continue ;; esac
+                    cand="$c"
+                    break
+                done
+                [ -n "$cand" ] || break
+                tried="$tried $cand"
+                attempts=$((attempts + 1))
+
+                if wg set "$WG_IFACE" peer "$peer_pub" endpoint "$cand" 2>/dev/null; then
+                    sleep 2
+                    if check_warp || { sleep 2; check_warp; }; then
+                        sed -i "s|^[[:space:]]*Endpoint[[:space:]]*=.*|Endpoint = ${cand}|g" "$WG_CONF" 2>/dev/null || true
+                        log "✅ 端点自愈：已热切换至 ${cand} 并恢复 (warp=on)，容器未重启"
+                        recovered=1
+                        break
+                    else
+                        warn "端点自愈：候选 ${cand} 未通，继续尝试下一个"
+                    fi
+                fi
+            done
+            [ "$recovered" -eq 1 ] || warn "端点自愈：本轮候选均未恢复，${interval}s 后继续重试"
+        done
+    ) &
+}
+
+# ==========================================
 # 4. Launch microsocks (WireGuard path)
 # ==========================================
 start_socks() {
@@ -699,6 +847,7 @@ run_wireguard_path() {
     capture_pre_warp_routes
     bring_up_wg
     install_policy_routes
+    start_wg_endpoint_monitor
 
     # CRITICAL: bring up SOCKS before any optional network probes.
     show_egress_ip &
